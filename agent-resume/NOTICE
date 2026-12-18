@@ -1,0 +1,13 @@
+agent-resume
+Copyright 2026 purisia
+
+mods/tabs-resume/ is derived from the "tabs" mod shipped with the Herdr app
+(version 0.1.18, https://github.com/herdrdev/herdr-app), licensed under the
+Apache License, Version 2.0.
+
+Changes from the original:
+- main.js: added a "세션 복구" (session restore) button that opens the
+  agent-resume dialog, and a 5-minute timer that saves the agent sessions open
+  in Herdr (store.js). Icon paths point at mods/tabs-resume/.
+- store.js: added (a copy of mods/agent-resume/store.js).
+- mod.json: title changed.

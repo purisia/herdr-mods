@@ -1,0 +1,5 @@
+﻿{
+  "place": "none",
+  "title": "Tabs (+ 세션 복구)",
+  "cloned_from": { "name": "tabs", "version": "0.1.18" }
+}

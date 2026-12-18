@@ -1,0 +1,5 @@
+# Written by the Herdr app into each mod folder
+*.d.ts
+jsconfig.json
+.DS_Store
+Thumbs.db
