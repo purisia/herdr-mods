@@ -46,13 +46,15 @@ export default class AgentResume extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       let ok = 0, fail = 0;
+      const done = [];
       for (const e of list) {
         this.status[e.session] = "checking";
         cx.notify();
         try {
-          await resumeOne(e, run);
-          this.status[e.session] = "resumed";
-          ok++;
+          const r = await resumeOne(e, run);
+          this.status[e.session] = r === "running" || r === "busy" ? "running" : "resumed";
+          if (r !== "running" && r !== "busy") ok++;
+          done.push(e.session);
         } catch (err) {
           this.status[e.session] = "failed";
           fail++;
@@ -62,6 +64,10 @@ export default class AgentResume extends View {
       }
       this.message = `복구 ${ok}개` + (fail ? ` · 실패 ${fail}개` : "");
       if (ok) notify({ title: "에이전트 세션 복구", body: this.message, level: fail ? "warning" : "success" });
+      // Take resumed (or already running) sessions off the restore list right away.
+      if (done.length) {
+        try { this.snap = await dismissPending(done); } catch (err) { console.log(`agent-resume dismiss: ${err}`); }
+      }
       cx.notify();
       // Give the agents a moment to start, then save so restored ones leave the list.
       await exec("powershell", ["-NoProfile", "-Command", "Start-Sleep -Seconds 10"], { timeout: 20000 });
@@ -83,9 +89,9 @@ export default class AgentResume extends View {
     const snap = this.snapshot();
     const pending = snap?.pending ?? [];
     const entries = snap?.entries ?? [];
-    const todo = pending.filter((e) => !["running", "resumed", "checking"].includes(this.status[e.session]));
-    const label = { running: "실행 중", stopped: "꺼짐", gone: "터미널 없음", checking: "확인 중…", resumed: "복구함", failed: "실패" };
-    const color = { running: t.done, resumed: t.done, stopped: t.blocked, gone: t.muted, checking: t.dim, failed: t.blocked };
+    const todo = pending.filter((e) => !["running", "resumed", "checking", "busy"].includes(this.status[e.session]));
+    const label = { running: "실행 중", stopped: "꺼짐", gone: "터미널 없음", checking: "확인 중…", resumed: "복구함", failed: "실패", busy: "시작 중" };
+    const color = { running: t.done, resumed: t.done, stopped: t.blocked, gone: t.muted, checking: t.dim, failed: t.blocked, busy: t.working };
 
     const button = (id, text, primary, onClick, disabled) =>
       h_flex().id(id).h(28).px(11).items_center().rounded(7).border_1().flex_none()

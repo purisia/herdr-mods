@@ -85,30 +85,69 @@ export async function getTerminal(address) {
   try { return JSON.parse(r.stdout); } catch { return null; }
 }
 
+/** Every process: pid -> { pid, ppid, name, exe }. One call per save. */
+export async function processTable() {
+  const r = await exec("powershell", ["-NoProfile", "-Command",
+    "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,ExecutablePath | ConvertTo-Json -Compress"],
+    { timeout: 60000 });
+  const table = new Map();
+  let list = [];
+  try { list = JSON.parse(r.stdout); } catch { list = []; }
+  for (const p of Array.isArray(list) ? list : [list]) {
+    if (p?.ProcessId) table.set(p.ProcessId, { pid: p.ProcessId, ppid: p.ParentProcessId, name: p.Name, exe: p.ExecutablePath });
+  }
+  return table;
+}
+
+/** The agent process running in a terminal: its foreground if that is an agent, else the
+ *  nearest agent under the terminal's root process. While an agent runs a tool, the tool is
+ *  the foreground, not the agent. */
+export function agentProcess(g, table) {
+  if (g?.foreground && agentFor(g.foreground.name)) {
+    const p = table?.get(g.foreground.pid);
+    return { pid: g.foreground.pid, name: g.foreground.name, exe: p?.exe || g.foreground.argv?.[0], cwd: g.foreground.cwd };
+  }
+  if (!table || !g?.pid) return null;
+  const children = new Map();
+  for (const p of table.values()) {
+    if (!children.has(p.ppid)) children.set(p.ppid, []);
+    children.get(p.ppid).push(p);
+  }
+  const queue = [...(children.get(g.pid) ?? [])];
+  for (let i = 0; i < queue.length && i < 500; i++) {
+    const p = queue[i];
+    if (agentFor(p.name)) return { pid: p.pid, name: p.name, exe: p.exe, cwd: null };
+    queue.push(...(children.get(p.pid) ?? []));
+  }
+  return null;
+}
+
 /** Agent sessions running in terminals that are open in a Herdr app space. */
 export async function collect() {
   const r = await hc(["ls", "--json"]);
   if (r.code !== 0) throw new Error("hc ls failed: " + (r.stderr || r.stdout));
   const list = JSON.parse(r.stdout).terminals ?? [];
   const open = new Set(spaces().map((s) => s.id));
+  const table = await processTable();
   const out = [];
   for (const t of list) {
     if (t.state !== "live") continue;
     const g = await getTerminal(t.address);
     const space = g?.labels?.["herdr.space"];
-    if (!g || !space || !open.has(space) || !g.foreground) continue; // not shown in the app
-    const agent = agentFor(g.foreground.name);
+    if (!g || !space || !open.has(space)) continue; // not shown in the app
+    const proc = agentProcess(g, table);
+    const agent = proc && agentFor(proc.name);
     if (!agent) continue;
     let found = null;
-    try { found = await agent.find(g.foreground); } catch { found = null; }
+    try { found = await agent.find(proc); } catch { found = null; }
     if (!found) continue;
     const e = {
       terminal: t.address,
       agent: agent.name,
       session: found.id,
       title: found.title || g.title || null,
-      exe: g.foreground.argv?.[0] || agent.match,
-      cwd: found.cwd || g.foreground.cwd || g.cwd || null,
+      exe: proc.exe || agent.match,
+      cwd: found.cwd || proc.cwd || g.cwd || null,
       space,
       tab: g.labels?.["herdr.tab"] ?? null,
       where: t.where ?? null,
@@ -131,7 +170,10 @@ export async function snapshotNow(boot) {
   let pending = old?.pending ?? [];
   if (old && old.boot && boot && old.boot !== boot) pending = [...pending, ...(old.entries ?? [])];
   const running = new Set(entries.map((e) => e.session));
-  pending = uniqueBySession(pending).filter((e) => !running.has(e.session));
+  // A terminal that already runs an agent session again (the restored one, or another the
+  // person switched to) no longer needs its old session restored.
+  const busyTerminals = new Set(entries.map((e) => e.terminal));
+  pending = uniqueBySession(pending).filter((e) => !running.has(e.session) && !busyTerminals.has(e.terminal));
   const snap = { boot: boot ?? old?.boot ?? null, saved: new Date().toISOString(), entries, pending };
   await saveSnapshot(snap);
   return snap;
@@ -150,17 +192,24 @@ export async function dismissPending(sessions) {
 // ---- restoring ---------------------------------------------------------------------------
 const psQuote = (s) => "'" + String(s).replace(/'/g, "''") + "'";
 
-/** "running" | "stopped" (its terminal is back as a shell) | "gone" (no terminal) */
+const SHELLS = ["powershell.exe", "pwsh.exe", "cmd.exe", "bash.exe", "bash", "zsh", "fish", "nu.exe", "nu", "sh"];
+
+/** "running" | "stopped" (its terminal is back at a shell prompt) | "busy" (something else
+ *  runs there, e.g. the agent still starting) | "gone" (no terminal) */
 export async function statusOf(e) {
   const g = await getTerminal(e.terminal);
   if (!g || g.state !== "live") return "gone";
-  return agentFor(g.foreground?.name) ? "running" : "stopped";
+  const fg = baseName(g.foreground?.name);
+  if (agentFor(fg)) return "running";
+  return !fg || SHELLS.includes(fg) ? "stopped" : "busy";
 }
 
+/** Resume one session. Only types into a terminal sitting at a shell prompt, so a second
+ *  click (or a second dialog) can't type the command into the agent it already started. */
 export async function resumeOne(e, run) {
   const state = await statusOf(e);
   const argv = Array.isArray(e.argv) && e.argv.length ? e.argv : [e.exe, "--resume", e.session];
-  if (state === "running") return "running";
+  if (state === "running" || state === "busy") return state;
   if (state === "stopped") {
     let line = "& " + argv.map(psQuote).join(" ");
     if (e.cwd) line = "Set-Location " + psQuote(e.cwd) + "; " + line;
